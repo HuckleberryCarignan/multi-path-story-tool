@@ -690,18 +690,19 @@ struct CanvasGridView: View {
             let ox = rawOX < 0 ? rawOX + spacing : rawOX
             let oy = rawOY < 0 ? rawOY + spacing : rawOY
 
+            // Batch every dot into a single path so the grid is one fill per
+            // frame instead of one per dot — this redraws on every pan frame.
+            var dots = Path()
             var x = ox
             while x < size.width {
                 var y = oy
                 while y < size.height {
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: x - 1, y: y - 1, width: 2, height: 2)),
-                        with: .color(dotColor)
-                    )
+                    dots.addEllipse(in: CGRect(x: x - 1, y: y - 1, width: 2, height: 2))
                     y += spacing
                 }
                 x += spacing
             }
+            ctx.fill(dots, with: .color(dotColor))
         }
         .background(backgroundView)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

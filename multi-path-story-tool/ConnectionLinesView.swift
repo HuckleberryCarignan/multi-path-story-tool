@@ -53,9 +53,9 @@ private struct PortAssignment {
 
 private struct ConnPathData {
     let id: UUID
+    let reverseID: UUID?
     let path: Path
     let color: Color
-    let isSelected: Bool
     let approach: CGPoint
     let tip: CGPoint
     let samples: [CGPoint]
@@ -64,6 +64,48 @@ private struct ConnPathData {
     // the source node, instead of rendering the reverse edge as its own line.
     let reverseTip: CGPoint?
     let reverseApproach: CGPoint?
+
+    func isSelected(_ selectedID: UUID?) -> Bool {
+        selectedID != nil && (selectedID == id || selectedID == reverseID)
+    }
+}
+
+// Routed paths and crossing points, computed in scaled world space (zoom
+// applied, pan NOT applied). Panning only translates everything, so this
+// layout stays valid while the canvas is dragged or scrolled.
+private struct ConnectionLayout {
+    let pathData:  [ConnPathData]
+    let underGaps: [Int: [CGPoint]]
+}
+
+// Holds the last computed layout so a pan-only re-render skips the expensive
+// routing and crossing-detection passes. Keyed on just the inputs that affect
+// geometry, so selection changes or dialogue edits don't invalidate it either.
+private final class ConnectionLayoutCache {
+    struct NodeGeometry: Equatable {
+        let id: UUID
+        let position: CGPoint
+        let width: CGFloat
+        let height: CGFloat
+    }
+
+    struct Key: Equatable {
+        let nodes:       [NodeGeometry]
+        let connections: [NodeConnection]
+        let dragOffsets: [UUID: CGSize]
+        let scale:       CGFloat
+    }
+
+    private var key: Key?
+    private var layout: ConnectionLayout?
+
+    func layout(for newKey: Key, compute: () -> ConnectionLayout) -> ConnectionLayout {
+        if let layout, key == newKey { return layout }
+        let fresh = compute()
+        key    = newKey
+        layout = fresh
+        return fresh
+    }
 }
 
 // Pairs up A→B with its reverse B→A (when both exist and neither is orphaned)
@@ -163,6 +205,8 @@ struct ConnectionLinesView: View {
     var dragOffsets: [UUID: CGSize] = [:]
     var canvasScale: CGFloat = 1.0
 
+    @State private var cache = ConnectionLayoutCache()
+
     var body: some View {
         let connections  = vm.connections
         let nodes        = vm.nodes
@@ -171,45 +215,45 @@ struct ConnectionLinesView: View {
         let drags        = dragOffsets
         let scale        = canvasScale
         // Computed once so both the canvas and the handle overlay share the same layout.
+        // Cheap relative to routing, and the handles need it in sync with the current frame.
         let assignments  = computePortAssignments(
             connections: connections, nodes: nodes,
             dragOffsets: drags, canvasScale: scale
         )
-        let xform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
-                                      tx: offset.width, ty: offset.height)
 
         // Routed once per connection so the canvas drawing, crossing detection,
-        // and the code-word label all agree on exactly the same curve — and so
-        // the (expensive) routing pass doesn't run twice per frame.
-        let pathData = buildPathData(connections: connections, nodes: nodes,
-                                      assignments: assignments, selectedID: selectedID,
-                                      xform: xform)
+        // and the code-word label all agree on exactly the same curve. Cached
+        // across pan-only frames, where none of the geometry inputs change.
+        let key = ConnectionLayoutCache.Key(
+            nodes: nodes.map { .init(id: $0.id, position: $0.position, width: $0.width, height: $0.height) },
+            connections: connections, dragOffsets: drags, scale: scale
+        )
+        let layout = cache.layout(for: key) {
+            let xform = CGAffineTransform(scaleX: scale, y: scale)
+            let pathData = buildPathData(connections: connections, nodes: nodes,
+                                          assignments: assignments, xform: xform)
+            return ConnectionLayout(pathData: pathData, underGaps: findUnderGaps(pathData))
+        }
+        let pathData  = layout.pathData
+        let underGaps = layout.underGaps
 
         ZStack {
             Canvas { ctx, _ in
-                // Phase 1: find crossings — record gap centres for the "under" path
-                var underGaps: [Int: [CGPoint]] = [:]
-                if pathData.count >= 2 {
-                    for i in 0..<pathData.count {
-                        for j in (i + 1)..<pathData.count {
-                            for pt in findIntersections(pathData[i].samples, pathData[j].samples) {
-                                underGaps[i, default: []].append(pt)
-                            }
-                        }
-                    }
-                }
+                // Layout is in scaled world space; shift it by the current pan.
+                ctx.translateBy(x: offset.width, y: offset.height)
 
-                // Phase 2: draw each path; stamp bridge knockouts where it goes "under"
+                // Draw each path; stamp bridge knockouts where it goes "under"
                 let bgColor = Color(nsColor: .windowBackgroundColor)
                 for (i, pd) in pathData.enumerated() {
-                    if pd.isSelected {
+                    let isSelected = pd.isSelected(selectedID)
+                    if isSelected {
                         ctx.stroke(pd.path, with: .color(.white.opacity(0.9)),
                                    style: StrokeStyle(lineWidth: 10, lineCap: .round))
                         ctx.stroke(pd.path, with: .color(.accentColor.opacity(0.45)),
                                    style: StrokeStyle(lineWidth: 8, lineCap: .round))
                     }
                     ctx.stroke(pd.path, with: .color(pd.color),
-                               style: StrokeStyle(lineWidth: pd.isSelected ? 3.5 : 2.5, lineCap: .round))
+                               style: StrokeStyle(lineWidth: isSelected ? 3.5 : 2.5, lineCap: .round))
                     drawArrowHead(ctx: ctx, tip: pd.tip, approach: pd.approach, color: pd.color)
                     if let reverseTip = pd.reverseTip, let reverseApproach = pd.reverseApproach {
                         drawArrowHead(ctx: ctx, tip: reverseTip, approach: reverseApproach, color: pd.color)
@@ -235,15 +279,30 @@ struct ConnectionLinesView: View {
                             offset: offset, scale: scale)
 
             // Editable code-word box, centred halfway along each line.
-            codeLabels(pathData: pathData, selectedID: selectedID)
+            codeLabels(pathData: pathData, selectedID: selectedID, offset: offset)
         }
     }
 
-    // Builds the routed, screen-space path (plus everything derived from it)
-    // for every primary connection exactly once per render pass.
+    // Finds where each pair of lines crosses, recording gap centres on the
+    // earlier ("under") path so a bridge knockout can be stamped there.
+    private func findUnderGaps(_ pathData: [ConnPathData]) -> [Int: [CGPoint]] {
+        var underGaps: [Int: [CGPoint]] = [:]
+        guard pathData.count >= 2 else { return underGaps }
+        for i in 0..<pathData.count {
+            for j in (i + 1)..<pathData.count {
+                for pt in findIntersections(pathData[i].samples, pathData[j].samples) {
+                    underGaps[i, default: []].append(pt)
+                }
+            }
+        }
+        return underGaps
+    }
+
+    // Builds the routed path (plus everything derived from it) for every
+    // primary connection, in scaled world space.
     private func buildPathData(
         connections: [NodeConnection], nodes: [StoryNode],
-        assignments: [UUID: PortAssignment], selectedID: UUID?, xform: CGAffineTransform
+        assignments: [UUID: PortAssignment], xform: CGAffineTransform
     ) -> [ConnPathData] {
         var allPaths: [ConnPathData] = []
         for (conn, reverse) in primaryConnections(connections) {
@@ -259,7 +318,6 @@ struct ConnectionLinesView: View {
                                   y: pa.to.y + pa.entryPort.dy * routingBuffer)
             let tip      = tipWorld.applying(xform)
             let approach = canvasApproach.applying(xform)
-            let isSelected = selectedID == conn.id || (reverse != nil && selectedID == reverse!.id)
             let color: Color = conn.isOrphaned
                 ? .red
                 : pastelColors[conn.colorIndex % pastelColors.count]
@@ -276,7 +334,7 @@ struct ConnectionLinesView: View {
             }
 
             allPaths.append(ConnPathData(
-                id: conn.id, path: path, color: color, isSelected: isSelected,
+                id: conn.id, reverseID: reverse?.id, path: path, color: color,
                 approach: approach, tip: tip, samples: samplePath(path),
                 reverseTip: reverseTip, reverseApproach: reverseApproach
             ))
@@ -287,11 +345,12 @@ struct ConnectionLinesView: View {
     // MARK: - Code-word labels
 
     @ViewBuilder
-    private func codeLabels(pathData: [ConnPathData], selectedID: UUID?) -> some View {
+    private func codeLabels(pathData: [ConnPathData], selectedID: UUID?, offset: CGSize) -> some View {
         ForEach(pathData, id: \.id) { pd in
+            let mid = pd.samples[pd.samples.count / 2]
             ConnectionCodeBox(
                 code: codeBinding(for: pd.id),
-                midpoint: pd.samples[pd.samples.count / 2],
+                midpoint: CGPoint(x: mid.x + offset.width, y: mid.y + offset.height),
                 isSelected: selectedID == pd.id
             )
         }
