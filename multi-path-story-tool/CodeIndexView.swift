@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 // Master index of every distinct, non-blank code used across all Story Entries
 // in the document. Lives beside the Story Entry panel so the codes stay handy
@@ -13,6 +14,8 @@ struct CodeIndexView: View {
     @State private var crossedOutCodes: Set<String> = []
     @State private var tooltipCode: String?
     @State private var hoverTask: Task<Void, Never>?
+    @State private var selectedCode: String?
+    @FocusState private var listFocused: Bool
 
     var sortedCodes: [(code: String, description: String)] {
         var descriptionsByCode: [String: String] = [:]
@@ -55,6 +58,59 @@ struct CodeIndexView: View {
         }
         .frame(maxHeight: .infinity)
         .background(Color(nsColor: .controlBackgroundColor))
+        // Focusable so ⌘C / ⌘X / ⌘V work here once a row has been clicked. The list
+        // is derived from the entries, so Cut behaves as Copy, and Paste adds a new
+        // code to the selected Story Entry.
+        .focusable(!isCollapsed)
+        .focused($listFocused)
+        .focusEffectDisabled()
+        .onCopyCommand { copyProviders() }
+        .onCutCommand { copyProviders() }
+        .onPasteCommand(of: [.plainText]) { _ in pasteCode() }
+        .contextMenu {
+            if !isCollapsed {
+                Button("Paste Code to Selected Entry") { pasteCode() }
+                    .disabled(!canPaste)
+            }
+        }
+    }
+
+    // MARK: - Copy / paste
+
+    private func clipboardText(for entry: (code: String, description: String)) -> String {
+        entry.description.isEmpty ? entry.code : "\(entry.code) - \(entry.description)"
+    }
+
+    private func copy(_ entry: (code: String, description: String)) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(clipboardText(for: entry), forType: .string)
+    }
+
+    private func copyProviders() -> [NSItemProvider] {
+        guard let code = selectedCode,
+              let entry = sortedCodes.first(where: { $0.code == code }) else { return [] }
+        return [NSItemProvider(object: clipboardText(for: entry) as NSString)]
+    }
+
+    private var canPaste: Bool {
+        guard let id = vm.selectedNodeID,
+              let node = vm.nodes.first(where: { $0.id == id }) else { return false }
+        return node.codes.count < vm.maxEntryCodes
+            && NSPasteboard.general.string(forType: .string) != nil
+    }
+
+    // Accepts "CODE" or "CODE - description" (the format Copy produces).
+    private func pasteCode() {
+        guard let id = vm.selectedNodeID,
+              let text = NSPasteboard.general.string(forType: .string)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { NSSound.beep(); return }
+        let firstLine = text.components(separatedBy: .newlines).first ?? text
+        let parts = firstLine.components(separatedBy: " - ")
+        let code = parts[0]
+        let description = parts.dropFirst().joined(separator: " - ")
+            .trimmingCharacters(in: .whitespaces)
+        if !vm.addCode(to: id, code: code, description: description) { NSSound.beep() }
     }
 
     private var expandedHeader: some View {
@@ -127,8 +183,17 @@ struct CodeIndexView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 4)
+        .background(selectedCode == entry.code ? Color.accentColor.opacity(0.15) : Color.clear)
         .contentShape(Rectangle())
+        .contextMenu {
+            Button("Copy") { copy(entry) }
+            Button("Cut") { copy(entry) }
+            Button("Paste Code to Selected Entry") { pasteCode() }
+                .disabled(!canPaste)
+        }
         .onTapGesture {
+            selectedCode = entry.code
+            listFocused = true
             if isCrossedOut { crossedOutCodes.remove(entry.code) } else { crossedOutCodes.insert(entry.code) }
         }
         .onHover { hovering in

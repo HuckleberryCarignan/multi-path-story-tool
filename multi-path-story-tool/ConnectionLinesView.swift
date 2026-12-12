@@ -678,6 +678,7 @@ private struct ConnectionHitPath: View {
         .onTapGesture {
             vm.selectedConnectionID = conn.id
             vm.selectedNodeID       = nil
+            vm.selectedNodeIDs      = []
         }
         .contextMenu {
             Text("Entry Side")

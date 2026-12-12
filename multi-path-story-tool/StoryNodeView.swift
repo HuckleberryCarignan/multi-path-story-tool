@@ -85,6 +85,12 @@ struct StoryNodeView: View {
                 vm.connectingFromNodeID = nil
             } else if NSEvent.modifierFlags.contains(.shift) {
                 vm.toggleSelection(node.id)
+            } else if vm.selectedNodeIDs.count > 1 && vm.selectedNodeIDs.contains(node.id) {
+                // Clicking a member of a multi-selection (e.g. a click with a hair of
+                // mouse wobble while grabbing the group) must not collapse the box
+                // selection down to this one entry; click empty canvas to deselect.
+                vm.selectedNodeID = node.id
+                vm.selectedConnectionID = nil
             } else {
                 vm.selectedNodeID  = node.id
                 vm.selectedNodeIDs = [node.id]

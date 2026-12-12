@@ -722,6 +722,24 @@ class StoryViewModel {
         registerUndo(action: "Add Code", from: before)
     }
 
+    /// Adds a code with the given text, applying the same sanitizing and length
+    /// limits as the Entry Codes fields. Returns false if nothing was added
+    /// (no such entry, entry is full, or the code is blank after sanitizing).
+    @discardableResult
+    func addCode(to nodeID: UUID, code: String, description: String) -> Bool {
+        guard let idx = nodes.firstIndex(where: { $0.id == nodeID }) else { return false }
+        guard nodes[idx].codes.count < maxEntryCodes else { return false }
+        let cleanCode = String(code.uppercased()
+            .filter { $0.isLetter || $0.isNumber }
+            .prefix(maxCodeLength))
+        guard !cleanCode.isEmpty else { return false }
+        let before = checkpoint()
+        nodes[idx].codes.append(EntryCode(code: cleanCode,
+                                          description: String(description.prefix(30))))
+        registerUndo(action: "Paste Code", from: before)
+        return true
+    }
+
     func removeCode(_ codeID: UUID, from nodeID: UUID) {
         guard let idx = nodes.firstIndex(where: { $0.id == nodeID }) else { return }
         guard nodes[idx].codes.contains(where: { $0.id == codeID }) else { return }

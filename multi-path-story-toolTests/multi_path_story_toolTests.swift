@@ -953,3 +953,353 @@ struct GitHubCommitBodyTests {
         #expect(body["sha"] as? String == "abc123")
     }
 }
+
+// MARK: - StoryViewModel: addCode(to:code:description:)
+
+@MainActor
+@Suite("StoryViewModel addCode with text")
+struct StoryViewModelAddCodeTextTests {
+
+    @Test func uppercasesStripsNonAlphanumericsAndLimitsLength() {
+        let vm = StoryViewModel()
+        let node = StoryNode(position: .zero)
+        vm.nodes = [node]
+
+        let added = vm.addCode(to: node.id, code: "a-b 1!2xyz", description: "Desc")
+
+        #expect(added)
+        #expect(vm.nodes[0].codes[0].code == "AB12")
+        #expect(vm.nodes[0].codes[0].description == "Desc")
+    }
+
+    @Test func truncatesDescriptionToThirtyCharacters() {
+        let vm = StoryViewModel()
+        let node = StoryNode(position: .zero)
+        vm.nodes = [node]
+
+        vm.addCode(to: node.id, code: "A", description: String(repeating: "x", count: 50))
+
+        #expect(vm.nodes[0].codes[0].description.count == 30)
+    }
+
+    @Test func rejectsCodesThatAreBlankAfterSanitizing() {
+        let vm = StoryViewModel()
+        let node = StoryNode(position: .zero)
+        vm.nodes = [node]
+
+        #expect(vm.addCode(to: node.id, code: " -!? ", description: "x") == false)
+        #expect(vm.nodes[0].codes.isEmpty)
+    }
+
+    @Test func rejectsWhenEntryIsFullOrMissing() {
+        let vm = StoryViewModel()
+        var node = StoryNode(position: .zero)
+        node.codes = (0..<vm.maxEntryCodes).map { EntryCode(code: "C\($0)") }
+        vm.nodes = [node]
+
+        #expect(vm.addCode(to: node.id, code: "NEW", description: "") == false)
+        #expect(vm.addCode(to: UUID(), code: "NEW", description: "") == false)
+        #expect(vm.nodes[0].codes.count == vm.maxEntryCodes)
+    }
+}
+
+// MARK: - StoryDocument
+
+@MainActor
+@Suite("StoryDocument")
+struct StoryDocumentTests {
+
+    @Test func codableRoundTripPreservesEverything() throws {
+        let a = StoryNode(name: "A", position: .zero)
+        let b = StoryNode(name: "B", position: CGPoint(x: 300, y: 0))
+        let conn = NodeConnection(fromNodeID: a.id, toNodeID: b.id, colorIndex: 2)
+        let group = StoryGroup(rect: CGRect(x: 0, y: 0, width: 400, height: 200))
+        let doc = StoryDocument(nodes: [a, b], connections: [conn], groups: [group])
+
+        let decoded = try JSONDecoder().decode(StoryDocument.self,
+                                               from: JSONEncoder().encode(doc))
+
+        #expect(decoded.nodes == [a, b])
+        #expect(decoded.connections == [conn])
+        #expect(decoded.groups == [group])
+        #expect(decoded.version == 1)
+    }
+}
+
+// MARK: - StoryViewModel: Save / load & change tracking
+
+@MainActor
+@Suite("StoryViewModel persistence")
+struct StoryViewModelPersistenceTests {
+
+    private func tempURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("test-\(UUID().uuidString).mpst")
+    }
+
+    @Test func editsMarkDocumentAsUnsaved() {
+        let vm = StoryViewModel()
+        #expect(vm.hasUnsavedChanges == false)
+        vm.addNode(at: .zero)
+        #expect(vm.hasUnsavedChanges == true)
+    }
+
+    @Test func saveThenLoadRoundTripsAndClearsUnsavedFlag() {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let vm = StoryViewModel()
+        let a = StoryNode(name: "A", dialogue: "hello", position: .zero)
+        let b = StoryNode(name: "B", position: CGPoint(x: 300, y: 0))
+        vm.nodes = [a, b]
+        vm.addConnection(from: a.id, to: b.id)
+        vm.groups = [StoryGroup(name: "Act 1", rect: CGRect(x: 0, y: 0, width: 500, height: 300))]
+        vm.currentFileURL = url
+        vm.saveDocument()
+        #expect(vm.hasUnsavedChanges == false)
+
+        let loaded = StoryViewModel()
+        loaded.loadFromDisk(url: url)
+
+        #expect(loaded.nodes == vm.nodes)
+        #expect(loaded.connections == vm.connections)
+        #expect(loaded.groups == vm.groups)
+        #expect(loaded.currentFileURL == url)
+        #expect(loaded.hasUnsavedChanges == false)
+    }
+
+    @Test func savingDropsBlankCodesButKeepsRealOnes() {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let vm = StoryViewModel()
+        var node = StoryNode(position: .zero)
+        node.codes = [EntryCode(code: ""), EntryCode(code: "  "), EntryCode(code: "AB12")]
+        vm.nodes = [node]
+        vm.currentFileURL = url
+        vm.saveDocument()
+
+        let loaded = StoryViewModel()
+        loaded.loadFromDisk(url: url)
+        #expect(loaded.nodes[0].codes.map(\.code) == ["AB12"])
+        // In-memory scratch codes are untouched by saving.
+        #expect(vm.nodes[0].codes.count == 3)
+    }
+
+    @Test func loadClearsSelectionState() {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let source = StoryViewModel()
+        source.nodes = [StoryNode(position: .zero)]
+        source.currentFileURL = url
+        source.saveDocument()
+
+        let vm = StoryViewModel()
+        vm.selectedNodeID = UUID()
+        vm.selectedNodeIDs = [UUID()]
+        vm.selectedConnectionID = UUID()
+        vm.connectingFromNodeID = UUID()
+        vm.loadFromDisk(url: url)
+
+        #expect(vm.selectedNodeID == nil)
+        #expect(vm.selectedNodeIDs.isEmpty)
+        #expect(vm.selectedConnectionID == nil)
+        #expect(vm.connectingFromNodeID == nil)
+    }
+}
+
+// MARK: - StoryViewModel: Snapping, selection & undo extras
+
+@MainActor
+@Suite("StoryViewModel misc behavior")
+struct StoryViewModelMiscTests {
+
+    @Test func selectedNodeReturnsMatchingNodeOrNil() {
+        let vm = StoryViewModel()
+        let node = StoryNode(name: "Pick me", position: .zero)
+        vm.nodes = [node]
+        #expect(vm.selectedNode == nil)
+        vm.selectedNodeID = node.id
+        #expect(vm.selectedNode?.name == "Pick me")
+        vm.selectedNodeID = UUID()
+        #expect(vm.selectedNode == nil)
+    }
+
+    @Test func snapDisabledLeavesDropPositionUnrounded() {
+        let vm = StoryViewModel()
+        vm.snapEnabled = false
+        let node = StoryNode(position: .zero)
+        vm.nodes = [node]
+        vm.finishDrag(node.id, by: CGSize(width: 13, height: 7), from: .zero)
+        #expect(vm.nodes[0].position == CGPoint(x: 13, y: 7))
+    }
+
+    @Test func addConnectionAllowedAgainAfterOriginalWasOrphaned() {
+        let vm = StoryViewModel()
+        let a = StoryNode(position: .zero)
+        let b = StoryNode(position: CGPoint(x: 300, y: 0))
+        vm.nodes = [a, b]
+        vm.addConnection(from: a.id, to: b.id)
+        vm.connections[0].isOrphaned = true
+
+        vm.addConnection(from: a.id, to: b.id)
+
+        #expect(vm.connections.count == 2)
+    }
+
+    @Test func deleteNodeClearsSelectionAndUndoRestoresIt() {
+        let vm = StoryViewModel()
+        let undoManager = UndoManager()
+        vm.undoManager = undoManager
+        let a = StoryNode(position: .zero)
+        let b = StoryNode(position: CGPoint(x: 300, y: 0))
+        vm.nodes = [a, b]
+        vm.addConnection(from: a.id, to: b.id)
+        vm.selectedNodeIDs = [a.id]
+        vm.selectedNodeID = a.id
+
+        vm.deleteNode(a.id)
+        #expect(vm.selectedNodeID == nil)
+        #expect(vm.selectedNodeIDs.isEmpty)
+
+        undoManager.undo()
+        #expect(vm.nodes.count == 2)
+        #expect(vm.connections.allSatisfy { !$0.isOrphaned })
+    }
+
+    @Test func undoRestoresRemovedConnection() {
+        let vm = StoryViewModel()
+        let undoManager = UndoManager()
+        vm.undoManager = undoManager
+        let a = StoryNode(position: .zero)
+        let b = StoryNode(position: CGPoint(x: 300, y: 0))
+        vm.nodes = [a, b]
+        // Set directly so setup doesn't register an undo that shares this run-loop undo group.
+        vm.connections = [NodeConnection(fromNodeID: a.id, toNodeID: b.id)]
+        let id = vm.connections[0].id
+
+        vm.removeConnection(id)
+        #expect(vm.connections.isEmpty)
+
+        undoManager.undo()
+        #expect(vm.connections.map(\.id) == [id])
+    }
+
+    @Test func addGroupCyclesColorIndexes() {
+        let vm = StoryViewModel()
+        let rect = CGRect(x: 0, y: 0, width: 100, height: 100)
+        vm.addGroup(worldRect: rect)
+        vm.addGroup(worldRect: rect)
+        #expect(vm.groups[0].colorIndex == 0)
+        #expect(vm.groups[1].colorIndex == 1)
+    }
+
+    @Test func moveAndResizeNonexistentGroupAreNoOps() {
+        let vm = StoryViewModel()
+        vm.groups = [StoryGroup(rect: CGRect(x: 0, y: 0, width: 200, height: 200))]
+        let before = vm.groups
+        vm.moveGroup(UUID(), by: CGSize(width: 10, height: 10))
+        vm.resizeGroup(UUID(), by: CGSize(width: 10, height: 10))
+        #expect(vm.groups == before)
+    }
+
+    @Test func copyWithNothingSelectedLeavesPasteAsNoOp() {
+        let vm = StoryViewModel()
+        vm.nodes = [StoryNode(position: .zero)]
+        vm.copySelectedNodes()
+        vm.pasteNodes()
+        #expect(vm.nodes.count == 1)
+    }
+
+    @Test func copyIgnoresConnectionsLeavingTheSelection() {
+        let vm = StoryViewModel()
+        let a = StoryNode(position: .zero)
+        let b = StoryNode(position: CGPoint(x: 300, y: 0))
+        vm.nodes = [a, b]
+        vm.addConnection(from: a.id, to: b.id)
+        vm.selectedNodeIDs = [a.id]
+
+        vm.copySelectedNodes()
+        vm.pasteNodes()
+
+        #expect(vm.nodes.count == 3)
+        #expect(vm.connections.count == 1)
+    }
+}
+
+// MARK: - StoryViewModel: Undo coverage for remaining edit actions
+
+@MainActor
+@Suite("StoryViewModel undo coverage")
+struct StoryViewModelUndoCoverageTests {
+
+    @Test func undoRestoresPreviousNodeName() {
+        let vm = StoryViewModel()
+        let undoManager = UndoManager()
+        vm.undoManager = undoManager
+        vm.nodes = [StoryNode(name: "Original", position: .zero)]
+
+        vm.updateNodeName(vm.nodes[0].id, "Renamed")
+        undoManager.undo()
+
+        #expect(vm.nodes[0].name == "Original")
+    }
+
+    @Test func undoRestoresDeletedGroup() {
+        let vm = StoryViewModel()
+        let undoManager = UndoManager()
+        vm.undoManager = undoManager
+        vm.groups = [StoryGroup(name: "Act 1", rect: CGRect(x: 0, y: 0, width: 200, height: 200))]
+        let id = vm.groups[0].id
+
+        vm.deleteGroup(id)
+        #expect(vm.groups.isEmpty)
+
+        undoManager.undo()
+        #expect(vm.groups.map(\.id) == [id])
+    }
+
+    @Test func undoRevertsGroupPinToggle() {
+        let vm = StoryViewModel()
+        let undoManager = UndoManager()
+        vm.undoManager = undoManager
+        vm.groups = [StoryGroup(rect: CGRect(x: 0, y: 0, width: 100, height: 100))]
+
+        vm.toggleGroupPin(vm.groups[0].id)
+        #expect(vm.groups[0].isPinned)
+
+        undoManager.undo()
+        #expect(vm.groups[0].isPinned == false)
+    }
+
+    @Test func undoRevertsGroupDragOfNodes() {
+        let vm = StoryViewModel()
+        let undoManager = UndoManager()
+        vm.undoManager = undoManager
+        let a = StoryNode(position: .zero)
+        let b = StoryNode(position: CGPoint(x: 300, y: 0))
+        vm.nodes = [a, b]
+
+        vm.finishGroupDrag(ids: [a.id, b.id], by: CGSize(width: 40, height: 40),
+                           from: [a.id: a.position, b.id: b.position])
+        #expect(vm.nodes[0].position == CGPoint(x: 40, y: 40))
+
+        undoManager.undo()
+        #expect(vm.nodes[0].position == a.position)
+        #expect(vm.nodes[1].position == b.position)
+    }
+
+    @Test func undoClearsSelectionSoNoStaleIDsLinger() {
+        let vm = StoryViewModel()
+        let undoManager = UndoManager()
+        vm.undoManager = undoManager
+
+        vm.addNode(at: .zero)
+        #expect(vm.selectedNodeID != nil)
+
+        undoManager.undo()
+        #expect(vm.selectedNodeID == nil)
+        #expect(vm.selectedNodeIDs.isEmpty)
+    }
+}

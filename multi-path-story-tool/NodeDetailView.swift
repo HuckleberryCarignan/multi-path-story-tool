@@ -161,17 +161,21 @@ struct NodeDetailView: View {
                 .foregroundStyle(.tertiary)
                 .padding(.leading, 22)
 
-                ForEach(Array(vm.nodes[idx].codes.enumerated()), id: \.element.id) { cIdx, entry in
+                // Bindings look the code up by ID rather than captured array index,
+                // so a row that outlives a selection change can't index out of range.
+                ForEach(vm.nodes[idx].codes) { entry in
+                    let codeBinding = codeFieldBinding(node.id, entry.id, \.code)
+                    let descBinding = codeFieldBinding(node.id, entry.id, \.description)
                     HStack(spacing: 6) {
-                        TextField("", text: $vm.nodes[idx].codes[cIdx].code)
+                        TextField("", text: codeBinding)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 44)
                             .font(.system(.body, design: .monospaced))
-                            .onChange(of: vm.nodes[idx].codes[cIdx].code) { _, newValue in
+                            .onChange(of: entry.code) { _, newValue in
                                 let sanitized = String(newValue.uppercased()
                                     .filter { $0.isLetter || $0.isNumber }
                                     .prefix(vm.maxCodeLength))
-                                if sanitized != newValue { vm.nodes[idx].codes[cIdx].code = sanitized }
+                                if sanitized != newValue { codeBinding.wrappedValue = sanitized }
                             }
 
                         Button {
@@ -183,18 +187,33 @@ struct NodeDetailView: View {
                         .foregroundStyle(.red)
                         .help("Remove code")
 
-                        TextField("", text: $vm.nodes[idx].codes[cIdx].description)
+                        TextField("", text: descBinding)
                             .textFieldStyle(.roundedBorder)
                             .frame(maxWidth: .infinity)
-                            .onChange(of: vm.nodes[idx].codes[cIdx].description) { _, newValue in
+                            .onChange(of: entry.description) { _, newValue in
                                 if newValue.count > 30 {
-                                    vm.nodes[idx].codes[cIdx].description = String(newValue.prefix(30))
+                                    descBinding.wrappedValue = String(newValue.prefix(30))
                                 }
                             }
                     }
                 }
             }
         }
+    }
+
+    private func codeFieldBinding(_ nodeID: UUID, _ codeID: UUID,
+                                  _ keyPath: WritableKeyPath<EntryCode, String>) -> Binding<String> {
+        Binding(
+            get: {
+                vm.nodes.first(where: { $0.id == nodeID })?
+                    .codes.first(where: { $0.id == codeID })?[keyPath: keyPath] ?? ""
+            },
+            set: { newValue in
+                guard let n = vm.nodes.firstIndex(where: { $0.id == nodeID }),
+                      let c = vm.nodes[n].codes.firstIndex(where: { $0.id == codeID }) else { return }
+                vm.nodes[n].codes[c][keyPath: keyPath] = newValue
+            }
+        )
     }
 
     @ViewBuilder
